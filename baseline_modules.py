@@ -82,7 +82,7 @@ from utils.Training_modules.save_training import FineTuneEarlyStopping
 from utils.Quantity_compute.Loss_fun import get_loss
 from utils.Training_modules.common_utils import (
     set_seed, load_sttgs_from_dir, get_db_path_finetune,
-    filter_samples_finetune, get_sample_type, get_fold_splits,
+    filter_samples_finetune, get_sample_type, get_fold_splits, load_cv_split_indices,
     MODEL_INIT_DIM,
     compute_regression_metrics, compute_classification_metrics,
 )
@@ -182,7 +182,7 @@ def _load_graphs_named(
         still_needed = needed - set(graphs.keys())
         if not still_needed:
             break
-        for name in list(still_needed):
+        for name in sorted(still_needed):
             path = os.path.join(d, f'{name}.pkl')
             if os.path.exists(path):
                 try:
@@ -957,7 +957,7 @@ def _run_ddG_baseline(config: dict, device: torch.device, save_dir: str) -> dict
     # ── Load WT training graphs (only PDB IDs present in mutant set) ──
     wt_train_dir = get_db_path_finetune(pdb_root, dist, 'base',
                                         if_mut=False, if_only_reg=True)
-    wt_names_needed = list({n.split('_')[0] for n in mut_graph_dict})
+    wt_names_needed = sorted({n.split('_')[0] for n in mut_graph_dict})
     print(f"  Loading WT training graphs from: {wt_train_dir}")
     wt_graph_dict = _load_graphs_named([wt_train_dir], wt_names_needed, min_nodes)
     print(f"  WT graphs loaded: {len(wt_graph_dict)}")
@@ -1017,7 +1017,14 @@ def _run_ddG_baseline(config: dict, device: torch.device, save_dir: str) -> dict
 
     # ── Fold splitting ─────────────────────────────────────────────
     train_names = [p[0] for p in all_train_pairs]
-    fold_splits = get_fold_splits(train_names, n_folds, seed, fold_strategy)
+    split_path = bl_cfg.get('mutation_split_path')
+    if split_path:
+        fold_splits = load_cv_split_indices(
+            split_path, train_names, n_folds, labels=[p[3] for p in all_train_pairs],
+        )
+        print(f"  Replaying mutation folds from: {split_path}")
+    else:
+        fold_splits = get_fold_splits(train_names, n_folds, seed, fold_strategy)
     groups = np.array([n.split('_')[0] for n in train_names])
     strategy_label = 'GroupKFold' if fold_strategy == 'group' else 'KFold'
     print(f"  Seeded {strategy_label} (seed={seed}): {len(np.unique(groups))} PDB groups, {n_folds} folds")
@@ -1434,7 +1441,7 @@ def _run_disc_binder_baseline(config: dict, device: torch.device, save_dir: str)
         split_data = json.load(f)
 
     all_names = [e[0].lower() for e in split_data['train'] + split_data['test']]
-    all_names = list(set(all_names))
+    all_names = sorted(set(all_names))
     print(f"  Total unique samples in split: {len(all_names)}")
 
     # ── Load graphs from all candidate source directories ─────────

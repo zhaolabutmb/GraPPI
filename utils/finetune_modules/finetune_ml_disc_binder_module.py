@@ -29,11 +29,12 @@ from model_collection.FineTuneModels import (
     get_pool_input_dim,
 )
 from utils.Training_modules.common_utils import (
-    set_seed, get_sample_type, load_ssl_config,
+    set_seed, get_sample_type, load_ssl_config, load_cv_split_indices,
     MODEL_INIT_DIM, EDGE_IN_DIM, METADATA,
 )
 from utils.Training_modules.classifier_data_loader import (
-    load_classifier_data, load_classifier_data_cv,
+    load_classifier_data, load_classifier_data_cv, load_classifier_data_from_split,
+    load_classifier_single_split, validate_classifier_seen,
 )
 from utils.Training_modules.ml_utils import (
     extract_features_classifier, build_classifiers,
@@ -136,12 +137,18 @@ def _run_ml_disc_binder_cv(
     # ---------------------------------------------------------------
     # Load CV pool + SSL seen/unseen split
     # ---------------------------------------------------------------
-    pool_sttgs, pool_labels = load_classifier_data_cv(
-        data_cfg=data_cfg,
-        save_dir=final_save_dir,
-        seed=seed,
-        min_nodes=data_cfg.get('min_nodes', 5),
-    )
+    split_path = test_cfg.get('split_path')
+    if split_path:
+        pool_sttgs, pool_labels = load_classifier_data_from_split(
+            data_cfg, split_path, n_folds=n_folds, min_nodes=data_cfg.get('min_nodes', 5),
+        )
+    else:
+        pool_sttgs, pool_labels = load_classifier_data_cv(
+            data_cfg=data_cfg,
+            save_dir=final_save_dir,
+            seed=seed,
+            min_nodes=data_cfg.get('min_nodes', 5),
+        )
     for name, st in pool_sttgs.items():
         st.protein_graph.y = torch.tensor(float(pool_labels[name]))
 
@@ -163,6 +170,8 @@ def _run_ml_disc_binder_cv(
         s[0]: (int(pool_labels[s[0]]) == 1 and s[0] in seen_pos_names)
         for s in samples
     }
+    if split_path:
+        validate_classifier_seen(split_path, sample_is_seen, cv_split_mode)
     n_pos_seen = sum(1 for s in samples
                      if pool_labels[s[0]] == 1 and s[0] in seen_pos_names)
     n_pos_unseen = sum(1 for s in samples
@@ -201,10 +210,16 @@ def _run_ml_disc_binder_cv(
     # ---------------------------------------------------------------
     # Build folds (identical to NN CV) and run ML per fold
     # ---------------------------------------------------------------
-    fold_splits = _build_ml_fold_splits(
-        samples, pool_labels, cv_split_mode, n_folds, seed,
-        seen_pos_names, unseen_pos_names,
-    )
+    if split_path:
+        fold_splits = load_cv_split_indices(
+            split_path, [s[0] for s in samples], n_folds, labels=labels_arr,
+        )
+        print(f"Replaying classifier folds from: {split_path}")
+    else:
+        fold_splits = _build_ml_fold_splits(
+            samples, pool_labels, cv_split_mode, n_folds, seed,
+            seen_pos_names, unseen_pos_names,
+        )
 
     mode_suffix = '' if cv_split_mode == 'global' else f"_{cv_split_mode}"
     base_name = f"ml_disc_binder{jk_suffix}{mode_suffix}"
@@ -415,13 +430,19 @@ def run_ml_disc_binder_finetuning(
     # Load classifier data (single train/test split)
     # ---------------------------------------------------------------
     ssl_save_dir = os.path.dirname(pretrained_path) if os.path.isfile(pretrained_path) else pretrained_path
-    train_sttgs, test_sttgs, train_labels, test_labels = load_classifier_data(
-        data_cfg=data_cfg,
-        ssl_save_dir=ssl_save_dir,
-        save_dir=final_save_dir,
-        seed=sys_cfg.get('seed', 42),
-        min_nodes=data_cfg.get('min_nodes', 5),
-    )
+    split_path = test_cfg.get('split_path')
+    if split_path:
+        train_sttgs, test_sttgs, train_labels, test_labels = load_classifier_single_split(
+            data_cfg, split_path, min_nodes=data_cfg.get('min_nodes', 5),
+        )
+    else:
+        train_sttgs, test_sttgs, train_labels, test_labels = load_classifier_data(
+            data_cfg=data_cfg,
+            ssl_save_dir=ssl_save_dir,
+            save_dir=final_save_dir,
+            seed=sys_cfg.get('seed', 42),
+            min_nodes=data_cfg.get('min_nodes', 5),
+        )
 
     # Stamp binary label into graph.y
     for name, st in train_sttgs.items():

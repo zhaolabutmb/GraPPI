@@ -22,7 +22,7 @@ from utils.Quantity_compute.Loss_fun import get_loss
 # Import shared utilities
 from utils.Training_modules.common_utils import (
     set_seed, load_sttgs_from_dir, load_ssl_config,
-    filter_samples_finetune, get_fold_splits,
+    filter_samples_finetune, get_fold_splits, load_cv_split_indices,
     MODEL_INIT_DIM, EDGE_IN_DIM, METADATA
 )
 from utils.Training_modules.finetune_training import (
@@ -125,7 +125,7 @@ def run_ddg_finetuning(config: Dict, device: torch.device, ssl_checkpoint_path: 
     print(f"Loading wild-type training graphs from: {wt_train_dir}")
     print(f"  (selecting {len(mut_pdb_ids_train)} unique PDB IDs from mutant set)")
     wt_sttgs_train = {}
-    for pdb_id in mut_pdb_ids_train:
+    for pdb_id in sorted(mut_pdb_ids_train):
         pkl_path = os.path.join(wt_train_dir, f'{pdb_id}.pkl')
         if os.path.exists(pkl_path):
             with open(pkl_path, 'rb') as fh:
@@ -339,7 +339,14 @@ def run_ddg_finetuning(config: Dict, device: torch.device, ssl_checkpoint_path: 
     seed = config.get('system', {}).get('seed', 42)
     fold_strategy = mut_cfg.get('fold_strategy', 'group')
     
-    fold_splits = get_fold_splits(train_names, n_folds, seed, fold_strategy)
+    split_path = mut_cfg.get('split_path')
+    if split_path:
+        fold_splits = load_cv_split_indices(
+            split_path, train_names, n_folds, labels=[p[3] for p in train_pairs],
+        )
+        print(f"Replaying mutation folds from: {split_path}")
+    else:
+        fold_splits = get_fold_splits(train_names, n_folds, seed, fold_strategy)
     
     pool_input_dim = get_pool_input_dim(
         hidden_dim, embedding_type,

@@ -53,6 +53,17 @@ available at https://zenodo.org/records/22946815. The NegaPPI dataset, comprisin
 negative and decoy protein–protein complexes for model development and benchmarking, is
 available at https://zenodo.org/records/22968504.
 
+After downloading `GraPPI-SSL_set.tar.gz` and `NegaPPI_set.tar.gz`, extract
+them from the repository directory:
+
+```bash
+mkdir -p ../GraPPI_data/PDB
+tar -xzf /path/to/GraPPI-SSL_set.tar.gz -C ../GraPPI_data/PDB
+tar -xzf /path/to/NegaPPI_set.tar.gz -C ../GraPPI_data/PDB
+```
+
+These datasets are not needed to run inference on your own PDB files.
+
 ## Installation
 
 **Verified versions:** Python 3.12, PyTorch 2.7.1+cu128, PyTorch Geometric 2.7.0
@@ -62,12 +73,32 @@ conda create -n GraPPI python=3.12
 conda activate GraPPI
 conda install -c bioconda usalign
 pip install pandas biopython tqdm openpyxl matplotlib seaborn numpy networkx PyYAML
-pip install -U scikit-learn
+pip install scikit-learn==1.8.0
 pip install torch==2.7.1+cu128 torchvision==0.22.1+cu128 torchaudio==2.7.1+cu128 --index-url https://download.pytorch.org/whl/cu128
 pip install torch_geometric
 pip install pyg_lib torch_scatter torch_sparse torch_cluster -f https://data.pyg.org/whl/torch-2.7.1+cu128.html
 pip install fair-esm
 ```
+
+For the distributed scikit-learn heads, use scikit-learn 1.8.0 as specified
+in `environment.yml`; model pickles are not guaranteed to work across versions.
+
+## Model checkpoints
+
+The model archives are separate from the dataset archives and have not yet
+been uploaded. Once available, download either the default inference bundle or
+the complete checkpoint collection and extract it from the repository directory:
+
+```bash
+mkdir -p ../GraPPI_data
+tar -xzf /path/to/GraPPI-models-default.tar.gz -C ../GraPPI_data
+```
+
+Use `GraPPI-models-complete.tar.gz` instead for the full collection. Both
+create `../GraPPI_data/trained_data_ssl_finetune/`, the default model location
+used by `GraPPI.py`. The archives include a model inventory and checksums.
+The default ESM models also require the pretrained `esm2_t33_650M_UR50D`
+model, which `fair-esm` downloads on first use if it is not already cached.
 
 ## Quick Start
 
@@ -75,9 +106,20 @@ pip install fair-esm
 |--------------|---------------------------------------------------|-----------------------------------|
 | `embed`      | Per-residue encoder embeddings (no task head)      | `esm-6-1024` encoder              |
 | `bind_score` | Binder probability (classification)                | `esm-2-1024` encoder + MLP head   |
-| `dg`         | Binding free energy ΔG (regression)                | `esm-6-512` encoder + SVR head    |
-| `mut_dg`     | Effect of mutation on binding, ΔΔG (regression)    | `esm-2-1024` encoder + SVR head   |
+| `dg`         | Binding affinity −ΔG (regression)                  | `esm-6-512` encoder + SVR head    |
+| `mut_dg`     | Mutant binding affinity −ΔG (regression)           | `esm-2-1024` encoder + SVR head   |
 
+**Affinity sign convention:** The affinity labels and direct outputs of `dg` and
+`mut_dg` are −ΔG in kcal/mol; negate them to obtain physical binding ΔG. The
+existing CSV columns `predicted_dG` and `predicted_ddG` retain their names for
+compatibility. Despite its name, `predicted_ddG` is the mutant's −ΔG, not ΔΔG.
+Given wild-type affinity $A_{\mathrm{wt}}=-\Delta G_{\mathrm{wt}}$ and mutant
+affinity $A_{\mathrm{mut}}=-\Delta G_{\mathrm{mut}}$, the mutation effect is:
+
+$$\Delta\Delta G=\Delta G_{\mathrm{mut}}-\Delta G_{\mathrm{wt}}=A_{\mathrm{wt}}-A_{\mathrm{mut}}$$
+
+The ΔΔG shown in the overview figure should therefore be understood as a
+derived quantity, not a direct model output.
 
 #### Chain annotation syntax
 
@@ -99,12 +141,15 @@ python GraPPI.py -pdb complex.pdb -chains A,B -task embed
 # Binder classification probability
 python GraPPI.py -pdb complex.pdb -chains A,B -task bind_score
 
-# Binding free energy (ΔG) regression
+# Binding affinity (−ΔG) regression
 python GraPPI.py -pdb complex.pdb -chains A,B -task dg
 
-# Mutation ΔΔG regression (requires a mutant structure)
+# Mutant binding affinity (−ΔG) regression (requires a mutant structure)
 python GraPPI.py -pdb complex.pdb -chains A,B -task mut_dg -mut_pdb complex_mut.pdb
 ```
+
+For an archive extracted outside the default location, add
+`-model_root /path/to/trained_data_ssl_finetune`.
 
 #### Batch mode (folder of PDBs)
 
@@ -158,6 +203,7 @@ for the combined sets.
 - `-output_dir` — where results/embeddings are written (default: current directory).
 - `-gpu_id` — CUDA device index (default: 0; falls back to CPU if unavailable).
 - `-dist` — distance cutoff (Å) for interface/edge construction (default: 8.0).
+- `-model_root` — directory containing the standard encoder and `_jkmean` head folders; defaults to `../GraPPI_data/trained_data_ssl_finetune` relative to the repository.
 - `-encoder_config_path` — use a custom SSL encoder instead of the default (directory, `ssl_edge_config.json`, or the `.pt` checkpoint itself).
 - `-task_model_config_path` — use a custom task-head checkpoint directly (`.pt` for a PyTorch pool+head model, `.pkl` for a scikit-learn model). Requires `-encoder_config_path` to also be set.
 
@@ -169,16 +215,16 @@ Run `python GraPPI.py -h` for the full flag reference and more detail on default
 train_unified.py              # Entry point — orchestrates all training phases
 GraPPI.py                     # Inference CLI — embed / bind_score / dg / mut_dg on new complexes
 SSL_train_module.py           # SSL pre-training orchestration
-finetune_dG_module.py         # ΔG regression fine-tuning (5-fold CV + test)
-finetune_ddG_module.py        # ΔΔG mutation fine-tuning (5-fold CV + test)
+finetune_dG_module.py         # Binding affinity regression fine-tuning (5-fold CV + test)
+finetune_ddG_module.py        # Mutant binding affinity fine-tuning (5-fold CV + test)
 finetune_disc_binder_module.py# Binder discrimination fine-tuning
 baseline_test_modules.py      # Baseline NN and ML model training
 
 model_configs/                # YAML configuration files
   config_full_pipeline.yaml   #   Full SSL + finetune pipeline
   config_ssl.yaml             #   SSL pre-training only
-  config_dG.yaml              #   ΔG regression only
-  config_ddG.yaml             #   ΔΔG mutation only
+  config_dG.yaml              #   Binding affinity regression only
+  config_ddG.yaml             #   Mutant binding affinity only
   config_disc_binder.yaml     #   Binder discrimination only
   config_baseline.yaml        #   Baseline models
   for_multirun/               #   Auto-generated configs for grid search

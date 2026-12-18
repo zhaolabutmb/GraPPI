@@ -31,7 +31,7 @@ from model_collection.FineTuneModels import (
 )
 from utils.Training_modules.common_utils import (
     set_seed, load_sttgs_from_dir, load_ssl_config,
-    filter_samples_finetune, get_fold_splits,
+    filter_samples_finetune, get_fold_splits, load_cv_split_indices,
     MODEL_INIT_DIM, EDGE_IN_DIM, METADATA,
 )
 from utils.Training_modules.ml_utils import (
@@ -161,7 +161,7 @@ def run_ml_ddG_finetuning(
     mut_pdb_ids_train = set(name.split('_')[0] for name in mut_sttgs_train.keys())
     print(f"Loading wild-type training graphs from: {wt_train_dir}")
     wt_sttgs_train = {}
-    for pdb_id in mut_pdb_ids_train:
+    for pdb_id in sorted(mut_pdb_ids_train):
         pkl_path = os.path.join(wt_train_dir, f'{pdb_id}.pkl')
         if os.path.exists(pkl_path):
             with open(pkl_path, 'rb') as fh:
@@ -333,7 +333,14 @@ def run_ml_ddG_finetuning(
     fold_strategy = mut_cfg.get('fold_strategy', 'group')
 
     train_names_list = [p[0] for p in train_pairs]
-    fold_splits = get_fold_splits(train_names_list, n_folds, seed, fold_strategy)
+    split_path = mut_cfg.get('split_path')
+    if split_path:
+        fold_splits = load_cv_split_indices(
+            split_path, train_names_list, n_folds, labels=[p[3] for p in train_pairs],
+        )
+        print(f"Replaying mutation folds from: {split_path}")
+    else:
+        fold_splits = get_fold_splits(train_names_list, n_folds, seed, fold_strategy)
 
     groups = np.array([p[0].split('_')[0] for p in train_pairs])
     unique_groups = np.unique(groups)

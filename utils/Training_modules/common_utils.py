@@ -59,12 +59,74 @@ def set_seed(seed: int):
 
 def load_sttgs_from_dir(pdb_dir: str):
     """Load all .pkl files from a directory."""
-    files = [f for f in os.listdir(pdb_dir) if f.endswith('.pkl')]
+    files = sorted(f for f in os.listdir(pdb_dir) if f.endswith('.pkl'))
     all_sttgs = {}
     for f in tqdm(files,total=len(files),desc="PDB graphs loading"):
         with open(os.path.join(pdb_dir, f), 'rb') as fh:
             all_sttgs[f.replace('.pkl', '').lower()] = pickle.load(fh)
     return all_sttgs
+
+
+def split_indices_from_records(records, names, labels=None):
+    """Map ordered saved partitions to indices, checking membership and labels."""
+    name_to_index = {name: index for index, name in enumerate(names)}
+    if len(name_to_index) != len(names):
+        raise ValueError("Current sample names are not unique.")
+    if labels is not None and len(labels) != len(names):
+        raise ValueError("Sample names and labels have different lengths.")
+
+    seen = set()
+    partitions = []
+    for partition, entries in records.items():
+        if not isinstance(entries, list):
+            raise ValueError(f"Split partition {partition!r} must be a list.")
+        indices = []
+        for entry in entries:
+            if isinstance(entry, str):
+                name = entry
+            elif isinstance(entry, (list, tuple)) and entry and isinstance(entry[0], str):
+                name = entry[0]
+            else:
+                raise ValueError(f"Invalid record in split partition {partition!r}: {entry!r}")
+            if name in seen:
+                raise ValueError(f"Duplicate sample in saved split: {name}")
+            if name not in name_to_index:
+                raise ValueError(f"Saved split sample is missing from current data: {name}")
+            seen.add(name)
+            index = name_to_index[name]
+            if labels is not None and not isinstance(entry, str) and len(entry) > 1:
+                if not np.isclose(float(entry[1]), float(labels[index]), rtol=0, atol=1e-5):
+                    raise ValueError(f"Saved split label differs from current data for {name}.")
+            indices.append(index)
+        partitions.append(np.asarray(indices, dtype=int))
+    missing = set(names) - seen
+    if missing:
+        raise ValueError(
+            f"Current data contains {len(missing)} samples absent from saved split: "
+            f"{sorted(missing)[:5]}"
+        )
+    return partitions
+
+
+def load_cv_split_indices(path, names, n_folds, labels=None):
+    """Replay ordered train/validation folds from a saved JSON manifest."""
+    with open(path, 'r') as fh:
+        manifest = json.load(fh)
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Expected a fold mapping in {path}.")
+    expected = {f'fold_{i}' for i in range(1, n_folds + 1)}
+    actual = {key for key in manifest if key.startswith('fold_')}
+    if actual != expected:
+        raise ValueError(f"Expected folds {sorted(expected)} in {path}; found {sorted(actual)}.")
+    folds = []
+    for index in range(1, n_folds + 1):
+        fold = manifest[f'fold_{index}']
+        if not isinstance(fold, dict) or 'train' not in fold or 'val' not in fold:
+            raise ValueError(f"Missing train/val partitions in fold_{index} of {path}.")
+        folds.append(tuple(split_indices_from_records(
+            {'train': fold['train'], 'val': fold['val']}, names, labels
+        )))
+    return folds
 
 
 def get_db_path_ssl(pdb_root: str, dist: str, embedding_type: str = 'base') -> str:

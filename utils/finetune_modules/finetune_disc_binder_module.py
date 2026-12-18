@@ -20,12 +20,13 @@ from model_collection.FineTuneModels import (
 )
 from utils.Training_modules.save_training import FineTuneEarlyStopping
 from utils.Training_modules.common_utils import (
-get_sample_type, load_ssl_config,
-    set_seed, compute_classification_metrics,
+    get_sample_type, load_ssl_config,
+    set_seed, compute_classification_metrics, load_cv_split_indices,
     MODEL_INIT_DIM, EDGE_IN_DIM, METADATA
 )
 from utils.Training_modules.classifier_data_loader import (
-    load_classifier_data, load_classifier_data_cv,
+    load_classifier_data, load_classifier_data_cv, load_classifier_data_from_split,
+    load_classifier_single_split, validate_classifier_seen,
 )
 
 from utils.Training_modules.finetune_training import (
@@ -174,12 +175,18 @@ def _run_disc_binder_cv(
     # ---------------------------------------------------------------
     # 1. Load the CV pool (pos + matched negatives)
     # ---------------------------------------------------------------
-    pool_sttgs, pool_labels = load_classifier_data_cv(
-        data_cfg=data_cfg,
-        save_dir=final_save_dir,
-        seed=seed,
-        min_nodes=data_cfg.get('min_nodes', 5),
-    )
+    split_path = test_cfg.get('split_path')
+    if split_path:
+        pool_sttgs, pool_labels = load_classifier_data_from_split(
+            data_cfg, split_path, n_folds=n_folds, min_nodes=data_cfg.get('min_nodes', 5),
+        )
+    else:
+        pool_sttgs, pool_labels = load_classifier_data_cv(
+            data_cfg=data_cfg,
+            save_dir=final_save_dir,
+            seed=seed,
+            min_nodes=data_cfg.get('min_nodes', 5),
+        )
 
     # Reject unsupported embedding types
     if embedding_type in ['+esm', '+esm480', 'only_esm', 'only_esm480']:
@@ -221,6 +228,8 @@ def _run_disc_binder_cv(
         s[0]: (int(pool_labels[s[0]]) == 1 and s[0] in seen_pos_names)
         for s in samples
     }
+    if split_path:
+        validate_classifier_seen(split_path, sample_is_seen, cv_split_mode)
     n_pos_seen   = sum(1 for s in samples
                        if pool_labels[s[0]] == 1 and s[0] in seen_pos_names)
     n_pos_unseen = sum(1 for s in samples
@@ -269,7 +278,12 @@ def _run_disc_binder_cv(
     # ---------------------------------------------------------------
     # 3. Fold splits per cv_split_mode
     # ---------------------------------------------------------------
-    if cv_split_mode == 'global':
+    if split_path:
+        fold_splits = load_cv_split_indices(
+            split_path, [s[0] for s in samples], n_folds, labels=labels_arr,
+        )
+        print(f"Replaying classifier folds from: {split_path}")
+    elif cv_split_mode == 'global':
         # Original behaviour: StratifiedKFold over the whole pool. Encoder
         # may have seen most positives during SSL pre-training, so the
         # overall AUC is leak-contaminated. Unseen-only metrics computed
@@ -728,13 +742,19 @@ def run_disc_binder_finetuning(
     # Load graph data (classifier: pos/neg binary loading)
     # ---------------------------------------------------------------
     ssl_save_dir = os.path.dirname(pretrained_path) if os.path.isfile(pretrained_path) else pretrained_path
-    train_sttgs, test_sttgs, train_labels, test_labels = load_classifier_data(
-        data_cfg=data_cfg,
-        ssl_save_dir=ssl_save_dir,
-        save_dir=final_save_dir,
-        seed=sys_cfg.get('seed', 42),
-        min_nodes=data_cfg.get('min_nodes', 5),
-    )
+    split_path = test_cfg.get('split_path')
+    if split_path:
+        train_sttgs, test_sttgs, train_labels, test_labels = load_classifier_single_split(
+            data_cfg, split_path, min_nodes=data_cfg.get('min_nodes', 5),
+        )
+    else:
+        train_sttgs, test_sttgs, train_labels, test_labels = load_classifier_data(
+            data_cfg=data_cfg,
+            ssl_save_dir=ssl_save_dir,
+            save_dir=final_save_dir,
+            seed=sys_cfg.get('seed', 42),
+            min_nodes=data_cfg.get('min_nodes', 5),
+        )
     # Stop the program for testing purpose here, to check if the data is loaded correctly
     #breakpoint()
     # Stamp binary label into graph.y so downstream code is uniform

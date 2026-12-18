@@ -30,6 +30,7 @@ from .common_utils import (
     set_seed,
     load_sttgs_from_dir,
     filter_samples_finetune,
+    split_indices_from_records,
 )
 
 
@@ -237,6 +238,119 @@ def _fill_preppi(
 # ============================================================================
 # Main entry point
 # ============================================================================
+def load_classifier_data_from_split(
+    data_cfg: Dict,
+    split_path: str,
+    n_folds: int = 0,
+    min_nodes: int = 5,
+) -> Tuple[Dict, Dict]:
+    """Load exactly the classifier samples named in a saved split manifest."""
+    with open(split_path, 'r') as fh:
+        manifest = json.load(fh)
+    if n_folds:
+        expected = {f'fold_{i}' for i in range(1, n_folds + 1)}
+        actual = {key for key in manifest if key.startswith('fold_')}
+        if actual != expected:
+            raise ValueError(f"Expected folds {sorted(expected)} in {split_path}; found {sorted(actual)}.")
+        partitions = [
+            manifest[f'fold_{i}'][part]
+            for i in range(1, n_folds + 1) for part in ('train', 'val')
+        ]
+    else:
+        partitions = [manifest['train'], manifest['test']]
+
+    labels = {}
+    for entries in partitions:
+        for entry in entries:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                raise ValueError(f"Invalid classifier split record: {entry!r}")
+            name, label = entry[0], entry[1]
+            if not isinstance(name, str) or label not in (0, 1):
+                raise ValueError(f"Invalid classifier split record: {entry!r}")
+            label = int(label)
+            if name in labels and labels[name] != label:
+                raise ValueError(f"Conflicting classifier labels for {name}.")
+            labels[name] = label
+
+    pdb_root, dist, embedding_type = (
+        data_cfg['pdb_root'], data_cfg['dist'], data_cfg['embedding_type']
+    )
+    directories = {
+        1: [_get_pos_dir(pdb_root, dist, embedding_type)],
+        0: [
+            _get_neg_dir(pdb_root, prefix, dist, embedding_type)
+            for prefix in ('swapped_sthg', 'random_mut_sthg', 'preppi_sthg',
+                           'swapped_abag_sthg')
+        ],
+    }
+    files = {0: {}, 1: {}}
+    for label, paths in directories.items():
+        for directory in paths:
+            if not os.path.isdir(directory):
+                continue
+            for filename in sorted(os.listdir(directory)):
+                if filename.endswith('.pkl'):
+                    name = filename[:-4].lower()
+                    if name in labels and labels[name] == label:
+                        files[label].setdefault(name, []).append(os.path.join(directory, filename))
+
+    graphs = {}
+    for name, label in labels.items():
+        candidates = files[label].get(name, [])
+        if len(candidates) != 1:
+            raise ValueError(
+                f"Expected exactly one graph for classifier sample {name}; found {candidates}."
+            )
+        with open(candidates[0], 'rb') as fh:
+            graphs[name] = pickle.load(fh)
+        if hasattr(graphs[name].protein_graph, 'mut_info'):
+            del graphs[name].protein_graph.mut_info
+    filtered = filter_samples_finetune(graphs, min_nodes=min_nodes)
+    missing = set(graphs) - set(filtered)
+    if missing:
+        raise ValueError(f"Saved classifier samples fail graph filtering: {sorted(missing)[:5]}")
+    print(f"Loaded {len(filtered)} classifier samples from saved split: {split_path}")
+    return filtered, labels
+
+
+def load_classifier_single_split(data_cfg: Dict, split_path: str, min_nodes: int = 5):
+    """Load the original ordered train/test samples from a saved classifier split."""
+    graphs, labels = load_classifier_data_from_split(data_cfg, split_path, min_nodes=min_nodes)
+    with open(split_path, 'r') as fh:
+        manifest = json.load(fh)
+    names = list(graphs)
+    train_idx, test_idx = split_indices_from_records(
+        {'train': manifest['train'], 'test': manifest['test']},
+        names, [labels[name] for name in names],
+    )
+    train_names = [names[i] for i in train_idx]
+    test_names = [names[i] for i in test_idx]
+    return (
+        {name: graphs[name] for name in train_names},
+        {name: graphs[name] for name in test_names},
+        {name: labels[name] for name in train_names},
+        {name: labels[name] for name in test_names},
+    )
+
+
+def validate_classifier_seen(
+    split_path: str, sample_is_seen: Dict[str, bool], cv_split_mode: str
+):
+    """Ensure saved CV seen/unseen flags match the selected SSL encoder split."""
+    with open(split_path, 'r') as fh:
+        manifest = json.load(fh)
+    for key, fold in manifest.items():
+        if not key.startswith('fold_'):
+            continue
+        for partition in ('train', 'val'):
+            for entry in fold[partition]:
+                if len(entry) > 2 and bool(entry[2]) != sample_is_seen[entry[0]]:
+                    raise ValueError(f"SSL seen/unseen status differs for {entry[0]}.")
+                if cv_split_mode == 'fixed_pos' and entry[1] == 1:
+                    if sample_is_seen[entry[0]] != (partition == 'train'):
+                        raise ValueError(f"Saved split does not follow fixed_pos for {entry[0]}.")
+
+
 def load_classifier_data(
     data_cfg: Dict,
     ssl_save_dir: str,

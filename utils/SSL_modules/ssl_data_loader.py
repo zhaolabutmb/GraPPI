@@ -401,7 +401,7 @@ def load_ssl_data_from_dir(
     Returns:
         Tuple of (graphs, pdb_names)
     """
-    files = [f for f in os.listdir(pdb_dir) if f.endswith('.pkl')]
+    files = sorted(f for f in os.listdir(pdb_dir) if f.endswith('.pkl'))
     
     graphs = []
     pdb_names = []

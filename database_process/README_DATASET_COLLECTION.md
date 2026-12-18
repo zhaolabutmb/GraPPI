@@ -9,6 +9,9 @@ All scripts and notebooks referenced live in
 [database_process/](.) and the resulting tables are written to
 [saved_tables/](saved_tables/).
 
+For the current two-stage graph-cache generation commands, see
+[Unified Training Pipeline](../README_UNIFIED_TRAINING.md#required-graph-preprocessing-before-training).
+
 ---
 
 ## 1. High-level overview
@@ -49,13 +52,14 @@ All scripts and notebooks referenced live in
                                               mutagenesis + AbEpiTope)
 ```
 
-Test complexes for every task are **excluded from the SSL set** so that no
-test sample is ever seen during pre-training or fine-tuning.
+The benchmark test pools require separate preparation. Historical mutation
+test structures and their wild-type parents should be considered separately
+when assessing overlap with the SSL set.
 
 > **Structure source for non-experimental complexes.** Structures used
-> in the **mutation set**, the **swap** and **PrePPI** binder-
-> discrimination negatives, and **AbEpiTope** are predicted with
-> **AlphaFold2-multimer**. The **interface-mutagenesis** negatives are
+> in the **mutation set** were generated with **FoldX** from wild-type
+> complexes. The **swap** and **PrePPI** binder-discrimination negatives
+> and **AbEpiTope** use predicted structures. The **interface-mutagenesis** negatives are
 > *not* re-folded — they are produced by editing the graph of the
 > corresponding wild-type complex (see §7.3). Experimental PDBs are
 > used directly only for the dimer set, the WT entries of the affinity
@@ -250,12 +254,10 @@ and [get_test_dataset_for_all_models.ipynb](get_test_dataset_for_all_models.ipyn
 
 The ΔΔG task uses the **mutation set** from PPB-Affinity (mutant rows
 with `Mutations` such as `A_L36K, B_R42E`) and the public **SKEMPI
-test** as the held-out set. Mutant complex structures are predicted
-with **AlphaFold2-multimer** rather than rotamer-only modeling, so the
-backbone is allowed to relax around the mutation.
-
-The associated wild-type PDBs of all SKEMPI test mutations are
-themselves removed from training and from the SSL set.
+test** as the held-out set. Mutant structures are generated with FoldX
+from their wild-type complexes. Some historical SSL training structures
+overlap with parents of held-out mutants; this is distinct from overlap
+between the mutant structures themselves.
 
 ---
 
@@ -263,7 +265,7 @@ themselves removed from training and from the SSL set.
 
 For the binary binder/non-binder task we need positive **and** negative
 complexes. Positives are the SSL binders. Negatives come from three
-complementary sources, each predicted with **AlphaFold2-multimer**.
+complementary sources, including graph-based interface mutagenesis.
 
 ### 7.1 Negative source 1 — swap negatives
 

@@ -7,8 +7,8 @@ chain annotations describing the two binding partners):
 
     embed       Extract per-residue encoder embeddings (no task head).
     bind_score  Predict a binder/non-binder probability (classification).
-    dg          Predict binding free energy (ΔG) (regression).
-    mut_dg      Predict the effect of mutation on binding (ΔΔG) — requires
+    dg          Predict binding affinity (−ΔG) (regression).
+    mut_dg      Predict mutant binding affinity (−ΔG) — requires
                 both a wild-type PDB (-pdb) and a mutant PDB (-mut_pdb).
 
 Chain annotation syntax (per complex): "<side_A_chains>,<side_B_chains>"
@@ -41,6 +41,7 @@ repo), mirroring the directory layout produced by train_unified.py. If a
 default checkpoint is missing, the script raises a clear error telling you
 exactly which file is expected — either place a trained checkpoint there, or
 point explicitly at your own via -encoder_config_path / -task_model_config_path.
+Use -model_root to look for the standard directory layout elsewhere.
 
 Custom checkpoints:
     -encoder_config_path may point to:
@@ -156,8 +157,9 @@ def resolve_encoder_config(args, task):
 
     key = ('embed', args.emb_type) if task == 'embed' else task
     defaults = DEFAULT_ENCODERS[key]
+    model_root = getattr(args, 'model_root', DEFAULT_MODEL_ROOT)
     ssl_dir, _, _, _, _ = get_model_dirs(
-        DEFAULT_MODEL_ROOT, defaults['num_layers'], defaults['hidden_dim_power'], defaults['embedding_type'],
+        model_root, defaults['num_layers'], defaults['hidden_dim_power'], defaults['embedding_type'],
     )
     ckpt_path = os.path.join(ssl_dir, 'ssl_edge_best.pt')
     if not os.path.isfile(ckpt_path):
@@ -179,8 +181,9 @@ def resolve_head_path(args, task, enc_cfg):
             raise FileNotFoundError(f"Task model checkpoint not found: {path}")
         return path
 
+    model_root = getattr(args, 'model_root', DEFAULT_MODEL_ROOT)
     _, head_dir, _, _, _ = get_model_dirs(
-        DEFAULT_MODEL_ROOT, enc_cfg['num_layers'], enc_cfg['hidden_dim_power'], enc_cfg['embedding_type'],
+        model_root, enc_cfg['num_layers'], enc_cfg['hidden_dim_power'], enc_cfg['embedding_type'],
         use_jk=USE_JK, jk_mode=JK_MODE,
     )
     filename_template, results_filename, model_key = DEFAULT_HEAD_TEMPLATES[task]
@@ -453,7 +456,7 @@ def run_mut_dg(args, entries, device):
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description='GraPPI inference CLI: embeddings / bind_score / dG / mutation ddG prediction.',
+        description='GraPPI inference CLI: embeddings / bind_score / binding and mutant affinity.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -467,6 +470,8 @@ def parse_args():
                          help='Mutant PDB file or folder. Required when -task mut_dg.')
     parser.add_argument('-output_dir', default=os.getcwd())
     parser.add_argument('-gpu_id', type=int, default=0)
+    parser.add_argument('-model_root', default=DEFAULT_MODEL_ROOT,
+                         help='Directory containing the SSL encoder and task-head folders.')
     parser.add_argument('-encoder_config_path', default=None,
                          help='SSL encoder config/checkpoint (directory, .json, or .pt). Overrides defaults.')
     parser.add_argument('-task_model_config_path', default=None,

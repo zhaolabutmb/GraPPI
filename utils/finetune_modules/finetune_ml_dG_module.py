@@ -31,7 +31,7 @@ from model_collection.FineTuneModels import (
 )
 from utils.Training_modules.common_utils import (
     set_seed, load_sttgs_from_dir, get_db_path_finetune,
-    filter_samples_finetune, load_ssl_config,
+    filter_samples_finetune, load_ssl_config, load_cv_split_indices,
     MODEL_INIT_DIM, EDGE_IN_DIM, METADATA,
 )
 from utils.Training_modules.ml_utils import (
@@ -253,7 +253,16 @@ def run_ml_dG_finetuning(
     labels = [1 if s[2] > 0 else 0 for s in all_samples]
     n_splits = finetune_cfg.get('n_folds', 5)
     seed = sys_cfg['seed']
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    split_path = finetune_cfg.get('split_path')
+    if split_path:
+        fold_splits = load_cv_split_indices(
+            split_path, [s[0] for s in all_samples], n_splits,
+            labels=[s[2] for s in all_samples],
+        )
+        print(f"Replaying affinity folds from: {split_path}")
+    else:
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        fold_splits = skf.split(all_samples, labels)
 
     ml_fold_results = defaultdict(dict)  # {model_name: {fold_id: {val: …, test: …}}}
     fold_split_log = {}
@@ -262,7 +271,7 @@ def run_ml_dG_finetuning(
     print(f"Starting {n_splits}-Fold CV — ML ΔG Regression")
     print(f"{'='*60}\n")
 
-    for fold, (train_idx, val_idx) in enumerate(skf.split(all_samples, labels)):
+    for fold, (train_idx, val_idx) in enumerate(fold_splits):
         fold_id = f'fold_{fold + 1}'
         print(f"\n--- {fold_id}/{n_splits} ---")
 

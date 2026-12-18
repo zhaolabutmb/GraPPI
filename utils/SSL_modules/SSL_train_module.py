@@ -14,7 +14,7 @@ from utils.Training_modules.GPU_tracking import get_gpu_memory_mb
 
 # Import shared utilities and training functions
 from utils.Training_modules.common_utils import (
-    set_seed, load_sttgs_from_dir, get_db_path_ssl,
+    set_seed, load_sttgs_from_dir, get_db_path_ssl, split_indices_from_records,
     MODEL_INIT_DIM, EDGE_IN_DIM, METADATA
 )
 from utils.Training_modules.ssl_training import (
@@ -89,12 +89,21 @@ def run_ssl_pretraining(config: Dict, device: torch.device) -> str:
     split_seed = data_cfg.get('split_seed', 42)
     set_seed(split_seed)
     n_samples = len(graphs)
-    indices = list(range(n_samples))
-    random.shuffle(indices)
-    split_idx = int(0.8 * n_samples)
-    
-    train_indices = indices[:split_idx]
-    val_indices = indices[split_idx:]
+    split_path = ssl_cfg.get('split_path')
+    if split_path:
+        with open(split_path, 'r') as fh:
+            saved_split = json.load(fh)
+        train_indices, val_indices = split_indices_from_records(
+            {'train': saved_split['train_names'], 'val': saved_split['val_names']},
+            pdb_names,
+        )
+        print(f"Replaying SSL split from: {split_path}")
+    else:
+        indices = list(range(n_samples))
+        random.shuffle(indices)
+        split_idx = int(0.8 * n_samples)
+        train_indices = indices[:split_idx]
+        val_indices = indices[split_idx:]
     
     train_graphs = [graphs[i] for i in train_indices]
     train_names = [pdb_names[i] for i in train_indices]
@@ -105,13 +114,16 @@ def run_ssl_pretraining(config: Dict, device: torch.device) -> str:
     
     # Save train/val split info
     split_info = {
-        'split_seed': split_seed,
+        'split_seed': saved_split.get('split_seed') if split_path else split_seed,
         'n_total': n_samples,
         'n_train': len(train_names),
         'n_val': len(val_names),
         'train_names': train_names,
         'val_names': val_names,
     }
+    if split_path:
+        split_info['source_split'] = os.path.abspath(split_path)
+        split_info['run_seed'] = split_seed
     split_info_path = os.path.join(final_save_dir, 'ssl_train_val_split.json')
     with open(split_info_path, 'w') as f:
         json.dump(split_info, f, indent=2)

@@ -1,246 +1,188 @@
-import os
-import sys
-import pickle
+#!/usr/bin/env python
+"""Build training graph caches from a CSV table and PDB files."""
+import argparse
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from datetime import datetime, timezone
 import json
-from datetime import datetime
-from tqdm.contrib.concurrent import process_map
+import math
+import multiprocessing
+import os
+from pathlib import Path
+import pickle
+import sys
+import tempfile
+
 import pandas as pd
+import torch
+from tqdm import tqdm
 
-project_root = os.path.abspath(os.path.join(os.getcwd(), '..'))
-if project_root not in sys.path:
-    sys.path.insert(0, project_root)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-from utils.gen_graphs_unified import (
-    StructureToHeteroGraph,
-    NoInterfaceError,
-    OversizedError,
-)
-
-# =====================================================================
-# Configuration
-# =====================================================================
-
-# --- Processing mode (mutually exclusive flags) ---
-# if_mut        : apply feature-space mutations from a pre-built mutant table
-# if_random_mut : generate random interface mutations on-the-fly from a WT table
-if_mut = False
-if_random_mut = True
-num_mut_on_each = 5   # mutations per side when if_random_mut=True
-
-assert not (if_mut and if_random_mut), "if_mut and if_random_mut are mutually exclusive"
-max_residues=2000
-# Load data tables
-if if_mut:
-    process_df = pd.read_csv('./saved_tables/mutant_table.csv')
-    save_path_hg = '../../GraPPI_data/curated_db/mutant_sthg_8A'
-    pdb_root_path = '../../GraPPI_data/'
-elif if_random_mut:
-    random_seed = 42
-    process_df = pd.read_csv('./saved_tables/dimer_table.csv')
-    save_path_hg = '../../GraPPI_data/curated_db/random_mut_sthg_8A'
-    pdb_root_path = ''
-    max_residues=1200
-else:
-    #wt_df = pd.read_csv('./saved_tables/wt_table.csv') # ~ 3k
-    #abet_df = pd.read_csv('./saved_tables/AbEpiTope_table.csv') # ~ 0.3k
-    #golden_df = pd.read_csv('./saved_tables/dimer_table.csv') # ~ 8.69k
-    #swap_df = pd.read_csv('./saved_tables/swapped_table.csv') # ~ 3.0k
-    process_df = pd.read_csv('./saved_tables/preppi_db.csv') # ~ 15k
-    #df = pd.concat([wt_df, golden_df, abet_df, swap_df], ignore_index=True)
-    save_path_hg = '../../GraPPI_data/curated_db/preppi_sthg_8A'
-    pdb_root_path = ''
-#save_path_3g = '../../curated_db/all_sttgs_8A'
-
-# Log files for tracking
-log_dir = './processing_logs'
-skipped_log_path = os.path.join(log_dir, 'skipped_no_interface.jsonl')
-error_log_path = os.path.join(log_dir, 'processing_errors.jsonl')
-
-# =====================================================================
-# Processing Functions
-# =====================================================================
-
-def make_json_serializable(obj):
-    """Convert numpy types to native Python types for JSON serialization."""
-    import numpy as np
-    if isinstance(obj, dict):
-        return {k: make_json_serializable(v) for k, v in obj.items()}
-    elif isinstance(obj, (list, tuple)):
-        return [make_json_serializable(v) for v in obj]
-    elif isinstance(obj, (np.bool_,)):
-        return bool(obj)
-    elif isinstance(obj, (np.integer,)):
-        return int(obj)
-    elif isinstance(obj, (np.floating,)):
-        return float(obj)
-    elif isinstance(obj, np.ndarray):
-        return obj.tolist()
-    return obj
+from utils.gen_graphs_unified import NoInterfaceError, OversizedError, StructureToHeteroGraph
 
 
-def log_skipped(pdb_name, reason, interface_info=None):
-    """Log a skipped PDB to the skip log file."""
-    entry = {
-        'timestamp': datetime.now().isoformat(),
-        'pdb_name': pdb_name,
-        'reason': reason,
-        'interface_info': make_json_serializable(interface_info)
+def resolve_pdb_path(value, data_root):
+    """Resolve repository table paths against a user-supplied GraPPI_data root."""
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    parts = path.parts
+    if len(parts) >= 3 and parts[:3] == ('..', '..', 'GraPPI_data'):
+        parts = parts[3:]
+    return Path(data_root).joinpath(*parts).resolve()
+
+
+def prepare_jobs(table, mode, data_root):
+    path_column = 'mut_paths' if mode == 'mutant' else 'paths'
+    required = {'PDB', 'Receptor Chains', 'Ligand Chains', path_column}
+    if mode == 'mutant':
+        required.add('new_pdb_name')
+    if mode != 'random-mut':
+        required.add('affinity')
+    missing = required - set(table.columns)
+    if missing:
+        raise ValueError(f"Missing required table columns: {sorted(missing)}")
+
+    jobs = []
+    seen = set()
+    for index, row in table.iterrows():
+        row = row.to_dict()
+        for column in required:
+            if not isinstance(row[column], str) or not row[column].strip():
+                raise ValueError(f"Row {index + 2}: {column} is empty.")
+        name = row['new_pdb_name'].strip() if mode == 'mutant' else Path(row[path_column]).stem
+        if mode == 'random-mut':
+            name += '_mut'
+        name = name.lower()
+        if not name or name in ('.', '..') or Path(name).name != name or '\\' in name:
+            raise ValueError(f"Row {index + 2}: invalid output name {name!r}.")
+        if name in seen:
+            raise ValueError(f"Duplicate output name {name!r} in the input table.")
+        seen.add(name)
+        if mode == 'random-mut':
+            row['affinity'] = 0.0
+        else:
+            try:
+                row['affinity'] = float(row['affinity'])
+            except ValueError as exc:
+                raise ValueError(f"Row {index + 2}: invalid affinity.") from exc
+            if not math.isfinite(row['affinity']):
+                raise ValueError(f"Row {index + 2}: affinity must be finite.")
+        row['paths'] = str(resolve_pdb_path(row[path_column].strip(), data_root))
+        jobs.append((name, row))
+    return jobs
+
+
+def save_pickle_exclusive(value, path):
+    """Publish a complete pickle without replacing an existing cache."""
+    path = Path(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}.', delete=False) as fh:
+            temporary = Path(fh.name)
+            pickle.dump(value, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.link(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def process_job(job):
+    name, row, options = job
+    output = Path(options['output_dir']) / f'{name}.pkl'
+    if output.exists():
+        if options['skip_existing']:
+            return {'name': name, 'status': 'exists'}
+        return {'name': name, 'status': 'error', 'error': f"Output already exists: {output}"}
+    try:
+        graph = StructureToHeteroGraph(aa_feature_path=str(REPO_ROOT / 'stored_data/AA_At_dict.json'))
+        graph.process_pdb(
+            row, root_path='', if_random_mut=options['mode'] == 'random-mut',
+            num_mut_on_each=options['num_mutations'], random_seed=options['seed'],
+            dist_cutoff=options['distance'], max_residues=options['max_residues'],
+        )
+        graph.get_hetero_graph(distance_threshold=options['distance'], validate_interface=True)
+        save_pickle_exclusive(graph, output)
+        return {'name': name, 'status': 'success'}
+    except (NoInterfaceError, OversizedError) as exc:
+        return {'name': name, 'status': 'no_interface' if isinstance(exc, NoInterfaceError)
+                else 'oversized', 'error': str(exc)}
+    except Exception as exc:
+        return {'name': name, 'status': 'error', 'error': f'{type(exc).__name__}: {exc}'}
+
+
+def initialize_worker():
+    torch.set_num_threads(1)
+
+
+def write_report(output_dir, stage, options, results):
+    report = {
+        'stage': stage, 'created_utc': datetime.now(timezone.utc).isoformat(),
+        'options': options, 'summary': dict(Counter(r['status'] for r in results)),
+        'results': results,
     }
-    with open(skipped_log_path, 'a') as f:
-        f.write(json.dumps(entry) + '\n')
+    fd, path = tempfile.mkstemp(prefix=f'{stage}_report_', suffix='.json', dir=output_dir)
+    with os.fdopen(fd, 'w') as fh:
+        json.dump(report, fh, indent=2)
+    print(f"Report: {path}")
+    print(f"Summary: {report['summary']}")
+    failures = [r for r in results if r['status'] == 'error']
+    for result in failures[:5]:
+        print(f"ERROR {result['name']}: {result['error']}", file=sys.stderr)
+    if len(failures) > 5:
+        print(f"{len(failures) - 5} additional errors are listed in the report.", file=sys.stderr)
+    return report['summary']
 
 
-def log_error(pdb_name, error_type, error_message):
-    """Log an error to the error log file."""
-    entry = {
-        'timestamp': datetime.now().isoformat(),
-        'pdb_name': pdb_name,
-        'error_type': error_type,
-        'error_message': error_message
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--table', required=True, help='Input CSV table.')
+    parser.add_argument('--data-root', required=True, help='GraPPI_data root used to resolve PDB paths.')
+    parser.add_argument('--output-dir', required=True, help='Directory for graph pickle files.')
+    parser.add_argument('--mode', choices=('standard', 'mutant', 'random-mut'), required=True)
+    parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--distance', type=float, default=8.0)
+    parser.add_argument('--max-residues', type=int, default=None,
+                        help='Maximum residues (default: 1200 random-mut, otherwise 2000).')
+    parser.add_argument('--num-mutations', type=int, default=5, help='Random mutations per side.')
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--skip-existing', action='store_true',
+                        help='Trust existing outputs; use only with the same inputs and settings.')
+    args = parser.parse_args(argv)
+    if args.workers < 1 or not math.isfinite(args.distance) or args.distance <= 0:
+        parser.error('--workers and --distance must be positive')
+    if args.num_mutations < 1 or (args.max_residues is not None and args.max_residues < 1):
+        parser.error('--num-mutations and --max-residues must be positive')
+    if args.seed < 0:
+        parser.error('--seed must be nonnegative')
+    table_path = Path(args.table).resolve()
+    data_root = Path(args.data_root).resolve()
+    if not data_root.is_dir():
+        parser.error(f'Data root is not a directory: {data_root}')
+    table = pd.read_csv(table_path, dtype=str, keep_default_na=False)
+    jobs = prepare_jobs(table, args.mode, data_root)
+    if not jobs:
+        raise ValueError('Input table has no rows.')
+    output_dir = Path(args.output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    options = {
+        'table': str(table_path), 'data_root': str(data_root), 'output_dir': str(output_dir),
+        'mode': args.mode, 'workers': args.workers, 'distance': args.distance,
+        'max_residues': args.max_residues or (1200 if args.mode == 'random-mut' else 2000),
+        'num_mutations': args.num_mutations, 'seed': args.seed, 'skip_existing': args.skip_existing,
     }
-    with open(error_log_path, 'a') as f:
-        f.write(json.dumps(entry) + '\n')
-
-
-def load_process_pdb_save_indiv(ind_row_of_df):
-    """
-    Process a single PDB and save the graphs.
-    
-    Handles non-interacting complexes gracefully by skipping them
-    and logging the skip.
-    
-    Args:
-        ind_row_of_df: Tuple of (index, row_of_df) from DataFrame.iterrows()
-        
-    Returns:
-        Dict with processing status information
-    """
-    global save_path_hg, if_mut, if_random_mut, num_mut_on_each, pdb_root_path
-    
-    idx, row_of_df = ind_row_of_df
-    
-    # Determine filename and mutation mode
-    if if_mut:
-        filename = row_of_df['new_pdb_name'].lower()
-        mutations = row_of_df['Mutations']
-    elif if_random_mut:
-        filename = row_of_df["paths"].split("/")[-1].replace(".pdb", "").lower() + '_mut'
-        mutations = None
-    else:
-        filename = row_of_df["paths"].split("/")[-1].replace(".pdb", "").lower()
-        mutations = None
-    
-    # Output paths
-    hg_output_path = f'{save_path_hg}/{filename}.pkl'
-    
-    result = {
-        'filename': filename,
-        'triple_graphs': 'skipped',
-        'hetero_graph': 'skipped',
-        'has_interface': True,
-        'error': None
-    }
-    
-    # ===== Process HeteroGraph =====
-    if not os.path.exists(hg_output_path):
-        try:
-            sthg = StructureToHeteroGraph(
-                aa_feature_path='../stored_data/AA_At_dict.json'
-            )
-            sthg.process_pdb(row_of_df, root_path=pdb_root_path, mutations=mutations,
-                             if_random_mut=if_random_mut, num_mut_on_each=num_mut_on_each,
-                             random_seed=random_seed, max_residues=max_residues)
-
-            sthg.get_hetero_graph(distance_threshold=8, validate_interface=True)
-            
-            with open(hg_output_path, 'wb') as f:
-                pickle.dump(sthg, f)
-            
-            result['hetero_graph'] = 'success'
-            
-        except NoInterfaceError as e:
-            result['hetero_graph'] = 'no_interface'
-            result['has_interface'] = False
-            result['error'] = str(e)
-            log_skipped(filename, 'NoInterfaceError (HeteroGraph)',
-                       sthg.interface_info if hasattr(sthg, 'interface_info') else None)
-
-        except OversizedError as e:
-            result['hetero_graph'] = 'oversized'
-            result['error'] = str(e)
-
-        except Exception as e:
-            result['hetero_graph'] = 'error'
-            result['error'] = str(e)
-            log_error(filename, type(e).__name__, str(e))
-    else:
-        result['hetero_graph'] = 'exists'
-    
-    return result
-
-
-def mp_process(df, n_processor=8):
-    """
-    Main multiprocess function to process all PDBs in the dataframe.
-    
-    Args:
-        n_processor: Number of parallel processes to use
-    """
-    # Create output directories
-    os.makedirs(save_path_hg, exist_ok=True)
-    os.makedirs(log_dir, exist_ok=True)
-    
-    print(f"Processing {len(df)} PDB structures...")
-    print(f"Output paths:")
-    print(f"  HeteroGraphs: {save_path_hg}")
-    print(f"  Logs: {log_dir}")
-    print()
-    
-    items = list(df.iterrows())
-    
-    # Process in parallel
-    results = process_map(
-        load_process_pdb_save_indiv, 
-        items, 
-        max_workers=n_processor, 
-        chunksize=4
-    )
-    
-    # Summarize results
-    print("\n" + "="*60)
-    print("Processing Summary")
-    print("="*60)
-    
-    summary = {
-        'hetero_graph': {'success': 0, 'exists': 0, 'no_interface': 0,
-                         'oversized': 0, 'error': 0, 'skipped': 0}
-    }
-    
-    no_interface_list = []
-    
-    for r in results:
-        summary['hetero_graph'][r['hetero_graph']] += 1
-        
-        if not r['has_interface']:
-            no_interface_list.append(r['filename'])
-    
-    
-    print("\nHetero Graphs:")
-    for status, count in summary['hetero_graph'].items():
-        if count > 0:
-            print(f"  {status}: {count}")
-    
-    if no_interface_list:
-        print(f"\nStructures with no interface ({len(no_interface_list)} total):")
-        for name in no_interface_list[:10]:  # Show first 10
-            print(f"  - {name}")
-        if len(no_interface_list) > 10:
-            print(f"  ... and {len(no_interface_list) - 10} more (see {skipped_log_path})")
-    
-    print("\n" + "="*60)
-    print("Processing Complete!")
-    print("="*60)
+    work = ((name, row, options) for name, row in jobs)
+    with ProcessPoolExecutor(
+        max_workers=args.workers, initializer=initialize_worker,
+        mp_context=multiprocessing.get_context('spawn'),
+    ) as executor:
+        results = list(tqdm(executor.map(process_job, work, chunksize=4), total=len(jobs)))
+    summary = write_report(output_dir, 'graph', options, results)
+    return 1 if summary.get('error', 0) else 0
 
 
 if __name__ == '__main__':
-    mp_process(n_processor=20, df=process_df)
+    sys.exit(main())

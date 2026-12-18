@@ -34,8 +34,8 @@ All downstream tasks (dg_reg, mutation, disc_binder) follow a **precomputed-embe
 |------|---------|
 | `train_unified.py` | Entry point — config loader and task dispatcher |
 | `SSL_train_module.py` | SSL masked edge prediction training loop |
-| `finetune_dG_module.py` | ΔG regression with 5-fold CV + held-out test |
-| `finetune_ddG_module.py` | ΔΔG mutation regression (paired mut/wt graphs) |
+| `finetune_dG_module.py` | Binding affinity regression with 5-fold CV + held-out test |
+| `finetune_ddG_module.py` | Mutant binding affinity regression (paired mut/wt graphs) |
 | `finetune_disc_binder_module.py` | Binary binder classification |
 | `baseline_test_modules.py` | Baseline NN (MLP) and sklearn ML models |
 | `model_configs/config_full_pipeline.yaml` | Full pipeline config template |
@@ -75,119 +75,174 @@ The SSL checkpoint path is passed automatically to each downstream task.
 
 ## Required graph preprocessing before training
 
-This repository assumes the graph cache is generated before training starts. The training modules do not reconstruct graph objects from raw PDB files on the fly; they expect pickle-based graph datasets already saved under `GraPPI_data/curated_db`.
+Training reads precomputed graph pickles; the checkpoint archives do not
+include them. The two stages below build base graphs on CPUs and then add
+ESM-2 features on a GPU (or CPU). Run commands from the repository root in
+the GraPPI environment. Use only trusted pickle files.
 
-If you want a clean retraining workflow without keeping preprocessed graphs in the repo, regenerate the dataset from the source PDB tables in the following order.
-
-### 1. Create the curated graph cache directory
-
-```bash
-mkdir -p /path/to/GraPPI_data/curated_db
-```
-
-Keep the data folders under this root so that the training modules can discover them by the expected names such as `pos_sthg_8A`, `unmut_sthg_8A`, `mutant_sthg_8A`, `random_mut_sthg_8A`, and the ESM variants.
-
-### 2. Edit and run the graph conversion script
-
-The main graph generation entry point is [database_process/mp_pdb_process.py](database_process/mp_pdb_process.py). This script builds a `StructureToHeteroGraph` object for each PDB row, performs interface validation, and saves the result as a `.pkl` file.
-
-For each dataset, edit the flags and the dataframe path at the top of the script:
-
-```python
-if_mut = False
-if_random_mut = False
-process_df = pd.read_csv('./saved_tables/dimer_table.csv')
-save_path_hg = '../../GraPPI_data/curated_db/pos_sthg_8A'
-```
-
-Then run:
+Extract the source PDB datasets into `GraPPI_data/PDB/` as described in the
+[README](README.md), and check that all structures needed by the selected
+tables are present. Set an **absolute** data root:
 
 ```bash
-cd database_process
-python mp_pdb_process.py
+DATA_ROOT=/absolute/path/to/GraPPI_data
+mkdir -p "$DATA_ROOT/curated_db"
 ```
 
-Repeat the same process for each dataset by switching `process_df` and `save_path_hg` to the target folder.
+### 1. Generate base graphs
 
-### 3. Build the positive set and wild-type set
+[mp_pdb_process.py](database_process/mp_pdb_process.py) reads a CSV table,
+constructs graphs in parallel and saves `StructureToHeteroGraph` wrappers
+with their labels. Example:
 
-The training code expects the positive graph folder to be named `pos_sthg_8A`.
-
-1. Process `dimer_table.csv` and save to `GraPPI_data/curated_db/pos_sthg_8A`
-2. Process `wt_table.csv` and save to `GraPPI_data/curated_db/unmut_sthg_8A`
-3. Copy the `.pkl` files from `unmut_sthg_8A` into `pos_sthg_8A` and overwrite if a file already exists
-
-This gives the model a positive set consistent with the repo's naming conventions while preserving the wild-type set for paired mutation tasks and downstream evaluation.
-
-### 4. Build the mutant set
-
-For mutated complexes, switch the script to mutant mode:
-
-```python
-if_mut = True
-if_random_mut = False
-process_df = pd.read_csv('./saved_tables/mutant_table.csv')
-save_path_hg = '../../GraPPI_data/curated_db/mutant_sthg_8A'
+```bash
+python database_process/mp_pdb_process.py \
+  --table database_process/saved_tables/wt_table.csv \
+  --data-root "$DATA_ROOT" --output-dir "$DATA_ROOT/curated_db/unmut_sthg_8A" \
+  --mode standard --workers 4
 ```
 
-Then run the script again. This creates the paired mutant graph set used by the ΔΔG regression workflow.
+Use the same command with the following table, mode and output combinations:
 
-### 5. Build the auxiliary decoy and non-binding datasets
+| Table in `database_process/saved_tables/` | Mode | Output directory under `curated_db/` |
+|---|---|---|
+| `dimer_table.csv` | `standard` | `dimer_sthg_8A` |
+| `wt_table.csv` | `standard` | `unmut_sthg_8A` |
+| `mutant_table.csv` | `mutant` | `mutant_sthg_8A` |
+| `dimer_table.csv` | `random-mut` | `random_mut_sthg_8A` |
+| `preppi_db.csv` | `standard` | `preppi_sthg_8A` |
+| `swapped_table.csv` | `standard` | `swapped_sthg_8A` |
+| `AbEpiTope_table.csv` | `standard` | `swapped_abag_sthg_8A` |
 
-Use the same conversion flow for the remaining dataset tables:
+For example, build the FoldX mutant and random-perturbation sets with:
 
-- `preppi_db.csv` → `GraPPI_data/curated_db/preppi_sthg_8A`
-- `swapped_table.csv` → `GraPPI_data/curated_db/swapped_sthg_8A`
-- `AbEpiTope_table.csv` → `GraPPI_data/curated_db/swapped_abag_sthg_8A`
-
-These folders are used as additional positives, negatives, or benchmark sets depending on the downstream task.
-
-### 6. Build the random-mutated negative set
-
-For the random-decoy pool used in classification and negative sampling, enable the random mutation mode:
-
-```python
-if_mut = False
-if_random_mut = True
-num_mut_on_each = 5
-process_df = pd.read_csv('./saved_tables/dimer_table.csv')
-save_path_hg = '../../GraPPI_data/curated_db/random_mut_sthg_8A'
+```bash
+python database_process/mp_pdb_process.py \
+  --table database_process/saved_tables/mutant_table.csv \
+  --data-root "$DATA_ROOT" --output-dir "$DATA_ROOT/curated_db/mutant_sthg_8A" \
+  --mode mutant --workers 4
+python database_process/mp_pdb_process.py \
+  --table database_process/saved_tables/dimer_table.csv \
+  --data-root "$DATA_ROOT" --output-dir "$DATA_ROOT/curated_db/random_mut_sthg_8A" \
+  --mode random-mut --workers 4 --seed 42
 ```
 
-This writes the folder used by the repo as `random_mut_sthg_8A` for negative sampling.
+`standard` reads `paths`; `mutant` reads **`mut_paths`**, the FoldX mutant
+structure, and names the output using `new_pdb_name`. It does not apply the
+mutation again to the wild-type structure. `random-mut` creates interface
+perturbations in feature space from `paths`; it does not run FoldX. Its
+defaults are five mutations per partner and seed 42, configurable with
+`--num-mutations` and `--seed`.
 
-### 7. Add ESM features through the notebook workflow
+The CSV needs `PDB`, `Receptor Chains`, `Ligand Chains`, the relevant path
+column, and numeric `affinity` except for `random-mut`. Mutant tables also
+need `new_pdb_name`. Relative paths are resolved under `--data-root`; the
+historical `../../GraPPI_data/` prefix is replaced by that root. Absolute
+paths remain absolute and may need editing on another machine.
 
-After the graph folders are created, open [database_process/Include_esm.ipynb](database_process/Include_esm.ipynb) and follow the same sample-type logic used in the notebook.
+The default distance is 8 Å. `--distance` and `--max-residues` can change
+processing; use matching output folder names and training configuration.
+Existing graph files are never overwritten: by default they are reported as
+errors. `--skip-existing` is for resuming **only when inputs and settings
+are unchanged**; it does not verify existing contents. Each run writes a
+JSON report of its parameters and per-sample outcomes. No-interface and
+oversized samples are reported as skipped; `no_interface` also includes
+insufficient interface residues for random perturbation. Other failures cause
+a nonzero exit status. Inspect the report before training.
 
-Important notes from the notebook:
+### 2. Add ESM features
 
-- Set `dist = '8A'`
-- Set `sample_type` according to the dataset you are processing, e.g. `unmut`, `swapped`, `dimer`, `swapped_abag`, `preppi`, `random_mut`, or `mutant`
-- For the mutant dataset, set `if_mut = True`; otherwise keep it `False`
-- Run the "Get seq dict" cells to create `*_seq_dicts_8A_hg.pkl`
-- Run the ESM embedding extraction cells to generate `*_seq_dicts_esm_8A_hg.pkl` or `*_seq_dicts_esm480_8A_hg.pkl`
-- Run the final "Load new seq dict with ESM emb" cells to write graph files into folders like:
-  - `pos_sthg_esm_8A`
-  - `unmut_sthg_esm_8A`
-  - `mutant_sthg_esm_8A`
-  - `random_mut_sthg_esm_8A`
-  - `preppi_sthg_esm_8A`
+[add_esm_to_graphs.py](database_process/add_esm_to_graphs.py) loads ESM-2
+once, obtains sequences from each saved graph (including perturbations), and
+creates new pickles with the same graph structure and labels:
 
-The notebook also handles test-domain folders such as `S79`, `S90`, and `SKEMPI_test` by copying the ESM-enriched graphs into the corresponding `_esm` directories.
+```bash
+python database_process/add_esm_to_graphs.py \
+  --input-dir "$DATA_ROOT/curated_db/unmut_sthg_8A" \
+  --output-dir "$DATA_ROOT/curated_db/unmut_sthg_esm_8A" \
+  --device cuda:0
+```
 
-### 8. Once the graph cache is ready
+Repeat for each base directory, naming the corresponding output as expected
+by training, e.g. `mutant_sthg_esm_8A`, `random_mut_sthg_esm_8A`,
+`preppi_sthg_esm_8A`, `swapped_sthg_esm_8A`, and
+`swapped_abag_sthg_esm_8A`. Default ESM-1280 features give 1285 node
+features; fair-esm downloads the model on first use if not cached. Use
+`--device cpu` without a GPU. `--esm-dim 480` selects the older ESM-480
+model and requires matching `esm480` directory names. Input and output
+directories must differ. Existing outputs, run reports, errors and
+`--skip-existing` follow the same rules as stage 1.
 
-At this point, the repo is ready for SSL and finetuning:
+These scripts generate ESM-enriched graphs directly, not the separate
+sequence-embedding dictionaries needed by `+esm` and `only_esm` modes. The
+historical [Include_esm.ipynb](database_process/Include_esm.ipynb) documents
+that separate workflow.
 
-- `GraPPI_data/curated_db/pos_sthg_8A` (or ESM version) for positive graphs
-- `GraPPI_data/curated_db/unmut_sthg_8A` and `mutant_sthg_8A` for mutation tasks
-- `GraPPI_data/curated_db/random_mut_sthg_8A` for negative sampling
-- the generated ESM directories for downstream embedding loading
+### 3. Assemble training and held-out pools
 
-With these folders in place, the SSL training flow in [train_unified.py](train_unified.py) can proceed without any additional graph-generation step.
+The commands above generate individual datasets, not the final benchmark
+splits. Assemble the positive SSL folder from the appropriate dimer and
+wild-type graphs, using the wild-type graph for overlapping names. Configure
+`data.pdb_root` to the resulting `curated_db` directory. Training expects
+`pos_sthg_8A` / `pos_sthg_esm_8A` for SSL,
+`unmut_sthg_8A` / `unmut_sthg_esm_8A` for affinity training, and the matching
+mutant and classifier-negative folders above.
 
-For downstream tasks, if you are not using built-in benchmark splits, the default training workflow still works as long as the required graph directories exist and `pdb_root` points to `GraPPI_data/curated_db`.
+**Do not train directly on all generated graphs when reproducing the
+benchmarks.** The affinity and mutation pipelines additionally expect
+`testset` / `testset_esm` and `testset_mut` / `testset_mut_esm`; the latter
+contains both mutant and wild-type graphs. Select the historical held-out
+samples and exclude them from the relevant training and SSL pools before
+assembling the folders. The scripts do not currently create these benchmark
+pools or establish their historical membership. The earlier notebook
+[get_test_dataset_for_all_models.ipynb](database_process/get_test_dataset_for_all_models.ipynb)
+contains historical preparation steps, some requiring external split files
+and path updates; it is not an automated reproducibility guarantee.
+
+Replay the saved SSL and CV manifests below after reconstructing the matching
+pools. A matching sample split does not prove that regenerated graphs
+exactly match historical graph caches, particularly for mutant structures
+and random perturbations.
+
+## Reproducible sample splits
+
+Graph filenames are loaded in sorted order before seeded splitting. With the
+same input graphs, configuration, seed and software, this makes **new** split
+membership independent of directory enumeration order. It does not reproduce
+historical splits that were originally generated from an unsorted directory.
+
+To replay a historical split, set `split_path` in the relevant configuration
+section to the matching saved JSON file:
+
+```yaml
+ssl:
+  split_path: /path/to/trained_data_ssl_finetune/2layers_10hdim_esm/ssl_train_val_split.json
+dg_reg:
+  split_path: /path/to/trained_data_ssl_finetune/2layers_10hdim_esm_jkmean/wt_dg_jkmean_5fold_splits.json
+mutation:
+  split_path: /path/to/trained_data_ssl_finetune/2layers_10hdim_esm_jkmean/ddg_5fold_jkmean_splits.json
+disc_binder:
+  split_path: /path/to/trained_data_ssl_finetune/2layers_10hdim_esm_jkmean/disc_binder_jkmean_5fold_splits.json
+```
+
+Choose the split file matching the actual model and task; ML runs have their
+own `ml_*_splits.json` files. For classifier CV, set `n_folds` and
+`cv_split_mode` to match the saved experiment; single-split runs use a
+`disc_binder*_splits.json` file. The loader replays the saved order and
+rejects missing, duplicate or label-mismatched samples and unexpected samples
+in the loaded pool. Classifier replay loads only the samples named in the
+manifest, ignoring other available graphs. Classifier CV also checks saved
+seen/unseen flags against the selected SSL encoder.
+Base and ESM baseline mutation runs accept `mutation_split_path` in their
+respective `baseline` or `esm_baseline` section; their other tasks already
+read saved splits through `split_source_dir`.
+
+Use absolute paths for `data.pdb_root`, task `pretrained_path`, `split_path`
+and `save_dir`, or resolve relative paths from the current working directory.
+Use a **new output directory** for retraining so saved checkpoints and split
+manifests are not overwritten. Replaying a split does not guarantee bitwise
+identical training across devices, software versions or stochastic operations.
+Inference batch results follow the rows of the supplied chains CSV.
 
 ## Configuration Reference
 
@@ -261,7 +316,7 @@ ssl:
 
 ### `dg_reg`
 
-ΔG binding affinity regression. Trains a `PoolHeadRegressor` with stratified 5-fold CV and evaluates on a held-out test set per fold.
+Binding affinity regression with targets of −ΔG in kcal/mol. Trains a `PoolHeadRegressor` with stratified 5-fold CV and evaluates on a held-out test set per fold.
 
 ```yaml
 dg_reg:
@@ -309,7 +364,7 @@ dg_reg:
 
 ### `mutation`
 
-ΔΔG mutation effect prediction. Trains a `PoolHeadDDGRegressor` that takes paired mutant and wild-type graphs and predicts ΔΔG.
+Mutant binding affinity prediction. Trains a `PoolHeadDDGRegressor` that takes paired mutant and wild-type graphs and predicts the mutant's −ΔG in kcal/mol, not ΔΔG. See the [affinity sign convention](README.md#quick-start) for the conversion to ΔG and the derived mutation effect.
 
 ```yaml
 mutation:

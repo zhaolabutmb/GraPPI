@@ -21,7 +21,7 @@ from utils.Training_modules.save_training import FineTuneEarlyStopping
 from utils.Quantity_compute.Loss_fun import get_loss
 from utils.Training_modules.common_utils import (
     set_seed, load_sttgs_from_dir, get_db_path_finetune,
-    filter_samples_finetune, load_ssl_config,
+    filter_samples_finetune, load_ssl_config, load_cv_split_indices,
     MODEL_INIT_DIM, EDGE_IN_DIM, METADATA
 )
 from utils.Training_modules.finetune_training import (
@@ -269,7 +269,16 @@ def run_dG_finetuning(config: Dict, device: torch.device, ssl_checkpoint_path: O
 
     # CV setup
     n_splits = finetune_cfg.get('n_folds', 5)
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=sys_cfg['seed'])
+    split_path = finetune_cfg.get('split_path')
+    if split_path:
+        fold_splits = load_cv_split_indices(
+            split_path, [s[0] for s in all_samples], n_splits,
+            labels=[s[2] for s in all_samples],
+        )
+        print(f"Replaying affinity folds from: {split_path}")
+    else:
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=sys_cfg['seed'])
+        fold_splits = skf.split(all_samples, labels)
 
     pool_input_dim = get_pool_input_dim(
         hidden_dim, embedding_type,
@@ -290,7 +299,7 @@ def run_dG_finetuning(config: Dict, device: torch.device, ssl_checkpoint_path: O
     # ---------------------------------------------------------------
     # Run cross-validation
     # ---------------------------------------------------------------
-    for fold, (train_idx, val_idx) in enumerate(skf.split(all_samples, labels)):
+    for fold, (train_idx, val_idx) in enumerate(fold_splits):
         fold_id = fold + 1
         print(f"\n{'='*60}")
         print(f"FOLD {fold_id}/{n_splits}")
